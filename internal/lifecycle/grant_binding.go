@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/pymthouse/settlement/internal/faults"
+	"github.com/pymthouse/settlement/internal/m4"
 	"github.com/pymthouse/settlement/internal/openmeter"
 	"github.com/pymthouse/settlement/internal/stripe"
 )
@@ -26,12 +28,25 @@ import (
 const MetaM4GrantID = "m4_grant_id"
 
 // currentGrant is the customer's grant binding right now; empty when unbound.
+//
+// It reads the customer past the metadata cache: the answer is frozen onto an
+// invoice or compared with a frozen one, so a binding changed a moment ago
+// must not lose to a cached copy.
+//
+// A binding that is not a valid M4 grant id is a permanent fault here, before
+// it can be frozen onto an invoice and charged. M4 would refuse the refill
+// after the customer had paid.
 func (s *Settler) currentGrant(ctx context.Context, inv *openmeter.Invoice) (string, error) {
-	metadata, err := s.customerMetadata(ctx, inv)
+	metadata, err := s.freshCustomerMetadata(ctx, inv)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(metadata.Get(MetaM4GrantID)), nil
+	grant := strings.TrimSpace(metadata.Get(MetaM4GrantID))
+	if grant != "" && !m4.ValidGrantID(grant) {
+		return "", faults.Permanentf("invalid_m4_grant",
+			"customer %s is bound to %s %q, which is not a valid M4 grant id", inv.Customer.ID, MetaM4GrantID, grant)
+	}
+	return grant, nil
 }
 
 // frozenGrant is the binding recorded on the Stripe invoice; empty when none.

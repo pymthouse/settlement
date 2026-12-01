@@ -146,7 +146,7 @@ func TestReconcileCompletesARefillThatExhaustedLiveRetries(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	settler := lifecycle.New(omClient, sc, stripeCfg, log)
 	bridge := &config.PaymentBridge{PrivateURL: m4Server.URL, Token: "tok", RefillLookback: 7 * 24 * time.Hour}
-	settler.SetPaymentBridge(bridge)
+	settler.SetPaymentBridge(bridge, dedupe.NewMemory(bridge.RefillLookback))
 
 	// paid adds a paid OpenMeter invoice whose Stripe invoice froze grant.
 	paid := func(id, customer, grant string, updated time.Time) string {
@@ -197,28 +197,54 @@ func TestReconcileCompletesARefillThatExhaustedLiveRetries(t *testing.T) {
 		t.Fatalf("live attempts: %d posts, ledger %v", posts, ledger)
 	}
 
-	// M4 recovers. The sweep finds the paid invoice and completes the refill;
-	// a second sweep replays it into the same ledger entry.
-	m4.mu.Lock()
-	m4.down = false
-	m4.mu.Unlock()
 	reconciler := NewReconciler(config.Worker{ReconcileMinAge: 10 * time.Minute, ReconcilePageSize: 2, PaymentBridge: bridge}, log, omClient, settler)
 	reconciler.now = func() time.Time { return now }
-	for range 2 {
+	sweep := func() {
+		t.Helper()
 		if err := reconciler.Sweep(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
+	gets := func(id string) int {
+		om.mu.Lock()
+		defer om.mu.Unlock()
+		return om.gets[id]
+	}
 
-	_, ledger := m4.state()
+	// A sweep while M4 is still down fails transiently and leaves the
+	// invoice to the next sweep. The unbound invoice is a final no-op.
+	sweep()
+	if _, ledger := m4.state(); len(ledger) != 0 {
+		t.Fatalf("M4 is down but the ledger has %v", ledger)
+	}
+	unboundLoads := gets("inv_unbound")
+	if unboundLoads == 0 {
+		t.Fatal("sweep never considered the unbound paid invoice")
+	}
+
+	// M4 recovers. The next sweep completes the refill.
+	m4.mu.Lock()
+	m4.down = false
+	m4.mu.Unlock()
+	sweep()
+	posts, ledger := m4.state()
 	if want := map[string]string{"invoice-grant:v1:sbx:om:inv_recent": "grant_a 42.50"}; fmt.Sprint(ledger) != fmt.Sprint(want) {
 		t.Fatalf("ledger %v, want %v", ledger, want)
 	}
+
+	// Both paid invoices are now final, so a later sweep spends no reads and
+	// no M4 calls on them.
+	recentLoads := gets("inv_recent")
+	sweep()
+	if again, _ := m4.state(); again != posts {
+		t.Fatalf("a settled refill reached M4 again: %d posts, was %d", again, posts)
+	}
+	if gets("inv_recent") != recentLoads || gets("inv_unbound") != unboundLoads {
+		t.Fatalf("a later sweep reloaded settled invoices: %v", om.gets)
+	}
+
 	om.mu.Lock()
 	defer om.mu.Unlock()
-	if om.gets["inv_unbound"] == 0 {
-		t.Fatal("sweep never considered the unbound paid invoice")
-	}
 	if om.gets["inv_expired"] != 0 || om.gets["inv_in_flight"] != 0 {
 		t.Fatalf("sweep loaded invoices outside its window: %v", om.gets)
 	}
@@ -232,8 +258,8 @@ func TestReconcileCompletesARefillThatExhaustedLiveRetries(t *testing.T) {
 		}
 	}
 	// Two pages per sweep: the second ends at the lookback edge.
-	if paidLists != 4 {
-		t.Fatalf("paid listing calls = %d, want 4", paidLists)
+	if paidLists != 6 {
+		t.Fatalf("paid listing calls = %d, want 6", paidLists)
 	}
 }
 

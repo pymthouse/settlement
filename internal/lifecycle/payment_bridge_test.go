@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/pymthouse/settlement/internal/config"
+	"github.com/pymthouse/settlement/internal/dedupe"
 	"github.com/pymthouse/settlement/internal/faults"
 	"github.com/pymthouse/settlement/internal/metrics"
 	"github.com/pymthouse/settlement/internal/openmeter"
@@ -108,7 +110,7 @@ func newBridgeFixture(t *testing.T, customer openmeter.Metadata) *bridgeFixture 
 	f.om.putInvoice(f.inv)
 	f.om.putCustomerMetadata(f.inv.Customer.ID, customer)
 	f.s = newTestSettler(t, f.om, f.sc, func(c *config.Stripe) { c.SandboxSecretKey = "sk_test_bridge" })
-	f.s.SetPaymentBridge(&config.PaymentBridge{PrivateURL: server.URL, Token: bridgeToken})
+	f.s.SetPaymentBridge(&config.PaymentBridge{PrivateURL: server.URL, Token: bridgeToken}, nil)
 	if _, err := f.s.DriveInvoice(context.Background(), &f.inv); err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +129,8 @@ func (f *bridgeFixture) markPaid() {
 }
 
 // rebind changes the customer's current binding and expires the metadata cache.
+// The grant binding is always read past the cache; see
+// TestGrantBindingIsReadPastTheMetadataCache.
 func (f *bridgeFixture) rebind(customer openmeter.Metadata) {
 	f.om.putCustomerMetadata(f.inv.Customer.ID, customer)
 	f.now = f.now.Add(2 * time.Minute)
@@ -187,7 +191,7 @@ func TestIssuingSyncFreezesAnInvoiceDraftedBeforeTheBridge(t *testing.T) {
 		t.Fatal("bridge off must not stamp a grant")
 	}
 
-	s.SetPaymentBridge(&config.PaymentBridge{PrivateURL: server.URL, Token: bridgeToken})
+	s.SetPaymentBridge(&config.PaymentBridge{PrivateURL: server.URL, Token: bridgeToken}, nil)
 	inv.StatusDetails.ExtendedStatus = "issuing.sync"
 	inv.ExternalIDs.Invoicing = si.ID
 	om.putInvoice(inv)
@@ -300,7 +304,6 @@ func TestGrantBindingMismatchIsPermanent(t *testing.T) {
 	}{
 		"rebound to another grant": {bound(), openmeter.Metadata{MetaM4GrantID: "grant_b", "stripe_livemode": "false"}},
 		"unbound after freezing":   {bound(), unbound()},
-		"bound after drafting":     {unbound(), bound()},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -369,7 +372,7 @@ func TestPaymentAmountsAndStates(t *testing.T) {
 	t.Run("bridge off keeps the plain lifecycle", func(t *testing.T) {
 		f := newBridgeFixture(t, bound())
 		f.markPaid()
-		f.s.SetPaymentBridge(nil)
+		f.s.SetPaymentBridge(nil, nil)
 		if handler, err := f.s.DriveInvoice(context.Background(), &f.inv); err != nil || handler != HandlerNoop {
 			t.Fatalf("disabled bridge: %q, %v", handler, err)
 		}
@@ -404,4 +407,126 @@ func TestPrepaidFlaggedStripeObjectsAreRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An invoice raised before its customer was bound, or before the bridge was
+// on, froze no grant. No grant was promised for it, so the refill is a no-op
+// rather than a permanent fault that no replay could ever clear.
+func TestInvoiceThatFrozeNoGrantIsANoOp(t *testing.T) {
+	f := newBridgeFixture(t, unbound())
+	f.markPaid()
+	f.rebind(bound())
+	before := refillCount(refillNotFrozen)
+
+	if _, err := f.s.DriveInvoice(context.Background(), &f.inv); err != nil {
+		t.Fatalf("bound after drafting: %v", err)
+	}
+	if posts, _ := f.m4.snapshot(); posts != 0 {
+		t.Fatalf("unfrozen invoice reached M4 %d times", posts)
+	}
+	if got := refillCount(refillNotFrozen) - before; got != 1 {
+		t.Fatalf("not_frozen metric moved by %v, want 1", got)
+	}
+}
+
+// A malformed grant id is refused before it is frozen onto the invoice, so the
+// customer is never charged for a refill M4 would refuse.
+func TestInvalidGrantIDIsRefusedBeforeTheInvoiceIsCharged(t *testing.T) {
+	om, sc := newFakeOpenMeter(t), newFakeStripe(t)
+	m4, server := newFakeM4(t)
+	inv := draftInvoice()
+	inv.Metadata = openmeter.Metadata{"stripe_livemode": "false"}
+	om.putInvoice(inv)
+	om.putCustomerMetadata(inv.Customer.ID, openmeter.Metadata{MetaM4GrantID: "tenant/../other", "stripe_livemode": "false"})
+	s := newTestSettler(t, om, sc, func(c *config.Stripe) { c.SandboxSecretKey = "sk_test_bridge" })
+	s.SetPaymentBridge(&config.PaymentBridge{PrivateURL: server.URL, Token: bridgeToken}, nil)
+
+	_, err := s.DriveInvoice(context.Background(), &inv)
+	if !faults.IsPermanent(err) || faults.Reason(err) != "invalid_m4_grant" {
+		t.Fatalf("got %v, want invalid_m4_grant", err)
+	}
+	si := sc.OnlyInvoice(t)
+	if si.Metadata[MetaM4GrantID] != "" || si.Status != "draft" {
+		t.Fatalf("invalid grant left status=%s m4_grant_id=%q", si.Status, si.Metadata[MetaM4GrantID])
+	}
+	if posts, _ := m4.snapshot(); posts != 0 {
+		t.Fatalf("invalid grant reached M4 %d times", posts)
+	}
+}
+
+// A binding changed a moment ago must win over the 60s customer cache, both
+// when it is frozen and when a payment is checked against it.
+func TestGrantBindingIsReadPastTheMetadataCache(t *testing.T) {
+	ctx := context.Background()
+	t.Run("freeze", func(t *testing.T) {
+		f := newBridgeFixture(t, unbound()) // drafting cached the unbound customer
+		f.om.putCustomerMetadata(f.inv.Customer.ID, bound())
+		f.inv.StatusDetails.ExtendedStatus = "issuing.sync"
+		f.inv.ExternalIDs.Invoicing = f.si.ID
+		f.om.putInvoice(f.inv)
+		if _, err := f.s.DriveInvoice(ctx, &f.inv); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.sc.OnlyInvoice(t).Metadata[MetaM4GrantID]; got != "grant_a" {
+			t.Fatalf("issuing froze m4_grant_id=%q from a stale cache, want grant_a", got)
+		}
+	})
+	t.Run("payment", func(t *testing.T) {
+		f := newBridgeFixture(t, bound())
+		f.markPaid()
+		f.om.putCustomerMetadata(f.inv.Customer.ID, openmeter.Metadata{MetaM4GrantID: "grant_b", "stripe_livemode": "false"})
+		_, err := f.s.DriveInvoice(ctx, &f.inv)
+		if faults.Reason(err) != "m4_grant_mismatch" {
+			t.Fatalf("a rebind inside the cache TTL refilled the old grant: %v", err)
+		}
+		if posts, _ := f.m4.snapshot(); posts != 0 {
+			t.Fatalf("stale binding reached M4 %d times", posts)
+		}
+	})
+}
+
+func TestRefillMarksKeepOnlyFinalOutcomes(t *testing.T) {
+	ctx := context.Background()
+	claimable := func(s *Settler, id string) bool {
+		finish, ok := s.ClaimRefillReplay(ctx, id)
+		finish(errors.New("transient"))
+		return ok
+	}
+
+	t.Run("an acknowledged refill is final", func(t *testing.T) {
+		f := newBridgeFixture(t, bound())
+		f.s.refillMarks = dedupe.NewMemory(time.Hour)
+		f.markPaid()
+		if _, err := f.s.DriveInvoice(ctx, &f.inv); err != nil {
+			t.Fatal(err)
+		}
+		if claimable(f.s, f.inv.ID) {
+			t.Fatal("the sweep may still replay a refill M4 acknowledged")
+		}
+	})
+	t.Run("a permanent fault is final", func(t *testing.T) {
+		f := newBridgeFixture(t, bound())
+		f.s.refillMarks = dedupe.NewMemory(time.Hour)
+		f.markPaid()
+		f.rebind(unbound())
+		if _, err := f.s.DriveInvoice(ctx, &f.inv); !faults.IsPermanent(err) {
+			t.Fatalf("want a permanent mismatch: %v", err)
+		}
+		if claimable(f.s, f.inv.ID) {
+			t.Fatal("the sweep may still replay a permanent fault")
+		}
+	})
+	t.Run("a transient failure stays replayable", func(t *testing.T) {
+		f := newBridgeFixture(t, bound())
+		f.s.refillMarks = dedupe.NewMemory(time.Hour)
+		f.markPaid()
+		f.m4.loseNext = 1
+		if _, err := f.s.DriveInvoice(ctx, &f.inv); err == nil || faults.IsPermanent(err) {
+			t.Fatalf("want a transient failure: %v", err)
+		}
+		// The sweep claims it, fails again, and must leave it claimable.
+		if !claimable(f.s, f.inv.ID) || !claimable(f.s, f.inv.ID) {
+			t.Fatal("a transient failure stopped the sweep from retrying")
+		}
+	})
 }

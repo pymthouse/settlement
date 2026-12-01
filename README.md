@@ -333,7 +333,7 @@ The series to alert on:
 | `settlement_webhooks_received_total{outcome="bad_signature"}` | Sustained — misconfigured secret or an attack |
 | `settlement_events_processed_total{outcome="failed"}` | Rate above baseline |
 | `settlement_reconcile_redriven_total` | Sustained — the live pipeline is dropping events |
-| `settlement_m4_grant_refills_total` | Read as a rate: sweeps replay paid invoices, so `refilled` and `unbound` repeat; faults surface in the DLQ series |
+| `settlement_m4_grant_refills_total` | Outcomes `refilled`, `unbound`, `not_frozen` and `zero_amount`. A live event and each redelivery count again; the sweep replays an invoice only until its refill is final. Faults surface in the DLQ series |
 | `settlement_committed_offset` | Flat while the topic advances — the worker is stuck |
 
 ---
@@ -494,7 +494,13 @@ payments in pymthouse.
 
 There is no static customer-to-grant map. When a tenant registers its users,
 pymthouse writes the grant id into the OpenMeter **customer** metadata as
-`m4_grant_id`. That value is the customer's current binding.
+`m4_grant_id`. That value is the customer's current binding. Settlement
+always reads it fresh from OpenMeter, past the customer metadata cache, so a
+rebind takes effect at once. A value that is not a valid M4 grant id (empty
+path segment, `.`/`..`, `/ \ ? # %`, control characters, over 200 bytes) is
+the permanent fault `invalid_m4_grant` at the draft or issuing hook. The
+invoice stays a draft, so the customer is never charged for a refill M4 would
+refuse.
 
 Settlement freezes the binding on the invoice. While the Stripe invoice is
 still a draft, the draft-sync and issuing-sync hooks copy the customer's
@@ -507,7 +513,7 @@ paid, the frozen value must equal the customer's current value.
 | none | none | Not an M4 tenant. The refill is a no-op, logged at info and counted as `settlement_m4_grant_refills_total{outcome="unbound"}`. It is not a fault. |
 | `g` | `g` | Grant `g` is refilled |
 | `g` | `h`, or none | Permanent fault `m4_grant_mismatch` |
-| none | `g` | Permanent fault `m4_grant_mismatch`. This happens when a customer is bound after its invoice was finalized. |
+| none | `g` | No-op, logged at warn with the customer's grant and counted as `outcome="not_frozen"`. The invoice was raised before the customer was bound, or before the bridge was on, so no grant was promised for it. If its usage should refill the grant after all, set `m4_grant_id` on the Stripe invoice and replay its `invoice.paid` event with `settlementctl replay`. |
 
 The frozen copy lives on the Stripe invoice, not the OpenMeter invoice. The
 only way to edit an OpenMeter invoice is a full-replace `PUT` of its lines and
@@ -591,16 +597,28 @@ With the bridge on, each reconciliation sweep therefore runs a second pass:
   `SETTLEMENT_RECONCILE_PAGE_SIZE`.
 - It skips any invoice younger than `SETTLEMENT_RECONCILE_MIN_AGE`.
 - It stops at the first invoice older than `SETTLEMENT_M4_REFILL_LOOKBACK`.
-- It re-drives every invoice in between through the path above.
+- It skips any invoice whose refill already reached a final outcome (see
+  below), before loading it.
+- It re-drives every other invoice in between through the path above.
 
 So an outage shorter than the lookback heals on its own. Replays are logged as
-`refills_replayed` and kept out of `settlement_reconcile_redriven_total`.
+`refills_replayed`, skipped invoices as `refills_settled`, and both are kept
+out of `settlement_reconcile_redriven_total`.
 
-Each sweep costs, for every paid invoice inside the window, one OpenMeter
-invoice GET, one cached customer GET and one Stripe invoice GET. A bound
-customer's invoice also costs one M4 top-up, which is a ledger read when the
-refill already landed. The live paid path makes the same calls once per
-event.
+**Refill marks.** A refill outcome is final when M4 acknowledged it, when it
+correctly moves nothing (`unbound`, `not_frozen`, zero amount), or when it is
+a permanent fault. Settlement then records `m4-refill:<OpenMeter invoice id>`
+in the dedupe store (Redis when `SETTLEMENT_REDIS_URL` is set), kept for the
+lookback plus a day. The sweep claims that key before it replays an invoice,
+so replicas do not replay the same invoice at once, and releases it only
+after a transient failure. A paid invoice therefore costs the sweep its reads
+only until its refill is final: one OpenMeter invoice GET, one customer GET
+and one Stripe invoice GET, plus one M4 top-up for a bound customer. If the
+store is unreachable, the sweep replays unmarked rather than stall.
+
+Marks gate only the sweep. A live event, a `settlementctl dlq redrive` or a
+`settlementctl replay` always runs the refill, so a permanent fault is
+recovered the usual way once its cause is fixed.
 
 ## Further reading
 

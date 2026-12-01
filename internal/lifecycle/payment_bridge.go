@@ -32,9 +32,10 @@ func refusePrepaid(invoiceID, stripeObjectID string, metadata map[string]string)
 
 // Outcomes of a refill that is not a fault, for M4GrantRefills.
 const (
-	refillRefilled = "refilled"
-	refillUnbound  = "unbound"
-	refillZero     = "zero_amount"
+	refillRefilled  = "refilled"
+	refillUnbound   = "unbound"
+	refillNotFrozen = "not_frozen"
+	refillZero      = "zero_amount"
 )
 
 func (s *Settler) refillAfterTransition(ctx context.Context, invoiceID, trigger string) error {
@@ -49,7 +50,15 @@ func (s *Settler) refillAfterTransition(ctx context.Context, invoiceID, trigger 
 	if inv.Status != openmeter.StatusPaid {
 		return fmt.Errorf("invoice %s is not confirmed paid", invoiceID)
 	}
-	return s.refillPaidInvoice(ctx, inv)
+	return s.refill(ctx, inv)
+}
+
+// refill credits a paid invoice's grant and marks a final outcome, so the
+// reconciliation sweep stops replaying it.
+func (s *Settler) refill(ctx context.Context, inv *openmeter.Invoice) error {
+	err := s.refillPaidInvoice(ctx, inv)
+	s.markRefill(ctx, inv.ID, err)
+	return err
 }
 
 // refillPaidInvoice credits a paid usage invoice's grant in M4.
@@ -58,7 +67,9 @@ func (s *Settler) refillAfterTransition(ctx context.Context, invoiceID, trigger 
 // never a user allocation. The grant is the one frozen on the Stripe invoice
 // at draft time, and it must still equal the customer's current binding.
 // A customer with no binding on either side is not an M4 tenant; the refill is
-// a no-op, not a fault.
+// a no-op, not a fault. Nor is an invoice that froze no grant although its
+// customer is bound now: it was raised before the binding (or before the
+// bridge), so no grant was promised for it.
 func (s *Settler) refillPaidInvoice(ctx context.Context, inv *openmeter.Invoice) error {
 	current, err := s.currentGrant(ctx, inv)
 	if err != nil {
@@ -83,6 +94,12 @@ func (s *Settler) refillPaidInvoice(ctx context.Context, inv *openmeter.Invoice)
 		return err
 	}
 	frozen := frozenGrant(paid)
+	if frozen == "" {
+		metrics.M4GrantRefills.WithLabelValues(refillNotFrozen).Inc()
+		s.log.Warn("paid invoice froze no m4 grant; its customer was bound afterwards, so nothing is refilled",
+			"invoice_id", inv.ID, "stripe_invoice", paid.ID, "openmeter_customer", inv.Customer.ID, "m4_grant_id", current)
+		return nil
+	}
 	if frozen != current {
 		return grantMismatch(inv, frozen, current)
 	}

@@ -171,9 +171,18 @@ func (s *Settler) customerMetadata(ctx context.Context, inv *openmeter.Invoice) 
 	if inv.Customer.ID == "" {
 		return openmeter.Metadata{}, nil
 	}
-
 	if cached, ok := s.customerCache.get(inv.Customer.ID, s.now()); ok {
 		return cached, nil
+	}
+	return s.freshCustomerMetadata(ctx, inv)
+}
+
+// freshCustomerMetadata reads the OpenMeter customer's metadata past the
+// cache, and refreshes the cache with it. Use it where a stale answer would be
+// acted on for good, such as freezing or checking an M4 grant binding.
+func (s *Settler) freshCustomerMetadata(ctx context.Context, inv *openmeter.Invoice) (openmeter.Metadata, error) {
+	if inv.Customer.ID == "" {
+		return openmeter.Metadata{}, nil
 	}
 
 	metadata, err := s.om.CustomerMetadata(ctx, inv.Customer.ID)

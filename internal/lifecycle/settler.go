@@ -40,6 +40,8 @@ type Settler struct {
 	// bridge and grants are set together when SETTLEMENT_PAYMENT_BRIDGE=m4.
 	bridge *config.PaymentBridge
 	grants *m4.Client
+	// refillMarks lets the sweep skip refills that reached a final outcome.
+	refillMarks RefillMarks
 }
 
 // New builds a Settler.
@@ -58,10 +60,13 @@ func New(om *openmeter.Client, sc *stripe.Client, cfg config.Stripe, log *slog.L
 func (s *Settler) SetClock(now func() time.Time) { s.now = now }
 
 // SetPaymentBridge enables or disables grant refills before the worker starts.
-func (s *Settler) SetPaymentBridge(b *config.PaymentBridge) {
-	s.bridge, s.grants = b, nil
+// marks may be nil, in which case the sweep replays every paid invoice in its
+// lookback.
+func (s *Settler) SetPaymentBridge(b *config.PaymentBridge, marks RefillMarks) {
+	s.bridge, s.grants, s.refillMarks = b, nil, nil
 	if b != nil {
 		s.grants = m4.New(b.PrivateURL, b.Token)
+		s.refillMarks = marks
 	}
 }
 
@@ -103,7 +108,7 @@ func (s *Settler) HandleOpenMeterNotification(ctx context.Context, raw []byte) (
 // re-driven invoice takes exactly the same path a live event would have.
 func (s *Settler) DriveInvoice(ctx context.Context, inv *openmeter.Invoice) (string, error) {
 	if s.bridge != nil && inv.Status == openmeter.StatusPaid {
-		return HandlerGrantRefill, s.refillPaidInvoice(ctx, inv)
+		return HandlerGrantRefill, s.refill(ctx, inv)
 	}
 	if inv.NeedsAttention() {
 		metrics.InvoicesNeedingAttention.WithLabelValues(attentionLabel(inv)).Inc()

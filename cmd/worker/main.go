@@ -96,9 +96,24 @@ func run() int {
 		}
 	}()
 
+	var refillMarks lifecycle.RefillMarks
+	if cfg.PaymentBridge != nil {
+		marks, err := dedupe.New(refillMarksConfig(cfg.Dedupe, cfg.PaymentBridge))
+		if err != nil {
+			log.Error("m4 refill marks store", "error", err)
+			return 1
+		}
+		defer func() {
+			if err := marks.Close(); err != nil {
+				log.Error("m4 refill marks store close", "error", err)
+			}
+		}()
+		refillMarks = marks
+	}
+
 	om := openmeter.New(cfg.OpenMeter)
 	settler := lifecycle.New(om, stripe.New(cfg.Stripe), cfg.Stripe, log)
-	settler.SetPaymentBridge(cfg.PaymentBridge)
+	settler.SetPaymentBridge(cfg.PaymentBridge, refillMarks)
 	runner := worker.New(cfg, log, settler, claims, dlq, readers)
 	reconciler := worker.NewReconciler(cfg, log, om, settler)
 
@@ -172,4 +187,12 @@ func observabilityRoutes(cfg config.Worker, om *openmeter.Client, log *slog.Logg
 	mux.Handle("/admin/", adminHandler)
 	mux.Handle("/admin", adminHandler)
 	return mux
+}
+
+// refillMarksConfig is the dedupe store that remembers final M4 grant refills.
+// It shares the event store's Redis and prefix, and keeps a mark a day past
+// the sweep's lookback so an invoice never re-enters the window unmarked.
+func refillMarksConfig(d config.Dedupe, bridge *config.PaymentBridge) config.Dedupe {
+	d.TTL = bridge.RefillLookback + 24*time.Hour
+	return d
 }
