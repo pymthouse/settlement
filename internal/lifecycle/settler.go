@@ -273,7 +273,11 @@ func (s *Settler) applyStripePaymentStatus(ctx context.Context, invoiceID, trigg
 		return s.payAfterIssuing(ctx, invoiceID, trigger)
 	}
 	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-	return HandlerPaymentStatus, fmt.Errorf("update payment status %s -> %s: %w", invoiceID, trigger, err)
+	return HandlerPaymentStatus, paymentStatusUpdateError(invoiceID, trigger, err)
+}
+
+func paymentStatusUpdateError(invoiceID, trigger string, err error) error {
+	return fmt.Errorf("update payment status %s -> %s: %w", invoiceID, trigger, err)
 }
 
 // payAfterIssuing finishes a late issuing sync, then applies trigger_paid.
@@ -296,8 +300,7 @@ func (s *Settler) payAfterIssuing(ctx context.Context, invoiceID, trigger string
 		return HandlerPaymentStatus, nil
 	}
 	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-	return HandlerPaymentStatus, fmt.Errorf(
-		"update payment status %s -> %s: %w", invoiceID, trigger, retryErr)
+	return HandlerPaymentStatus, paymentStatusUpdateError(invoiceID, trigger, retryErr)
 }
 
 // completeIssuingBeforePaid drives an invoice still parked at issuing.sync so
@@ -392,7 +395,7 @@ func (s *Settler) paymentPending(ctx context.Context, inv *openmeter.Invoice) er
 			return s.refillAfterTransition(ctx, inv.ID, trigger)
 		}
 		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-		return fmt.Errorf("update payment status %s -> %s: %w", inv.ID, trigger, err)
+		return paymentStatusUpdateError(inv.ID, trigger, err)
 	}
 	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "ok").Inc()
 	return s.refillAfterTransition(ctx, inv.ID, trigger)

@@ -593,8 +593,10 @@ func TestRefillMarksKeepOnlyFinalOutcomes(t *testing.T) {
 		if _, err := f.s.DriveInvoice(ctx, &f.inv); err == nil || faults.IsPermanent(err) {
 			t.Fatalf("want a transient failure: %v", err)
 		}
-		// The sweep claims it, fails again, and must leave it claimable.
-		if !claimable(f.s, f.inv.ID) || !claimable(f.s, f.inv.ID) {
+		// The sweep claims it, releases it, and must be able to claim it again.
+		first := claimable(f.s, f.inv.ID)
+		again := claimable(f.s, f.inv.ID)
+		if !first || !again {
 			t.Fatal("a transient failure stopped the sweep from retrying")
 		}
 	})
