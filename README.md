@@ -505,7 +505,13 @@ refuse.
 Settlement freezes the binding on the invoice. While the Stripe invoice is
 still a draft, the draft-sync and issuing-sync hooks copy the customer's
 `m4_grant_id` into the **Stripe invoice** metadata (`m4_grant_id`). The copy
-is write-once and is never applied after finalization. When the invoice is
+is write-once and is never applied after finalization. Those two hooks take
+a per-invoice lease first — in Redis when `SETTLEMENT_REDIS_URL` is set, in
+the process otherwise — then re-read the Stripe invoice and hold the lease
+through the freeze and, on issuing, through finalization. Another driver
+that finds the lease held (a second replica, the reconciliation sweep, a
+redelivered hook) gets a retryable error and does not write. Without Redis
+the lease does not cross replicas, same as event dedupe. When the invoice is
 paid, the frozen value must equal the customer's current value.
 
 | Frozen on invoice | Customer now | Result |

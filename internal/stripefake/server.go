@@ -113,6 +113,10 @@ type Server struct {
 
 	// amountPaid overrides the amount_paid recomputed from items, by invoice.
 	amountPaid map[string]int64
+
+	// beforeUpdate runs at the start of an invoice update, before the fake
+	// applies it. Tests use it to overlap a second writer with the first.
+	beforeUpdate func()
 }
 
 // New builds a fake Stripe server.
@@ -465,7 +469,22 @@ func (s *Server) searchInvoices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"data": data})
 }
 
+// SetBeforeUpdate installs a hook invoked at the start of an invoice update,
+// before the fake applies it.
+func (s *Server) SetBeforeUpdate(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beforeUpdate = fn
+}
+
 func (s *Server) updateInvoice(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	hook := s.beforeUpdate
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
 	form := parseForm(r)
 
 	s.mu.Lock()

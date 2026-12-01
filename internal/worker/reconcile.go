@@ -134,79 +134,104 @@ func (r *Reconciler) redrive(ctx context.Context, in openmeter.ListInvoicesInput
 			return counts, err
 		}
 		if len(list.Items) == 0 {
-			break
+			return counts, nil
 		}
-
-		for i := range list.Items {
-			invoice := &list.Items[i]
-
-			if !updatedSince.IsZero() && invoice.UpdatedAt.Before(updatedSince) {
-				return counts, nil
-			}
-			// Skip anything recent enough that its event may still be in
-			// flight. Racing a live notification would mean two workers
-			// driving the same invoice at once.
-			if r.now().Sub(invoice.UpdatedAt) < r.cfg.ReconcileMinAge {
-				continue
-			}
-
-			finish := func(error) {}
-			if claim != nil {
-				var ok bool
-				if finish, ok = claim(ctx, invoice.ID); !ok {
-					counts.settled++
-					continue
-				}
-			}
-
-			// List responses are not guaranteed to carry the lines, totals,
-			// external ids and metadata draftSync/DriveInvoice need — re-fetch
-			// the full invoice before driving it.
-			full, err := r.om.GetInvoice(ctx, invoice.ID)
-			if err != nil {
-				finish(err)
-				r.log.Error("reconcile could not reload invoice",
-					"invoice_id", invoice.ID, "error", err)
-				continue
-			}
-
-			handler, err := r.settler.DriveInvoice(ctx, full)
-			finish(err)
-			if err != nil {
-				// Log and continue: one stuck invoice must not stop the sweep
-				// from rescuing the rest. The live pipeline will retry it too.
-				r.log.Error("reconcile could not advance invoice",
-					"invoice_id", full.ID,
-					"status", full.Status,
-					"extended_status", full.StatusDetails.ExtendedStatus,
-					"handler", handler,
-					"error", err)
-				continue
-			}
-			switch handler {
-			case lifecycle.HandlerNoop:
-				continue
-			case lifecycle.HandlerGrantRefill:
-				counts.replayed++
-				continue
-			}
-
-			counts.redriven++
-			metrics.ReconcileRedriven.WithLabelValues(handler).Inc()
-			r.log.Info("reconcile re-drove stuck invoice",
-				"invoice_id", full.ID,
-				"handler", handler,
-				"status", full.Status,
-				"extended_status", full.StatusDetails.ExtendedStatus,
-				"stalled_for", r.now().Sub(full.UpdatedAt).Round(time.Second).String())
+		if r.advanceListed(ctx, list.Items, updatedSince, claim, &counts) {
+			return counts, nil
 		}
-
 		if len(list.Items) < r.cfg.ReconcilePageSize {
-			break
+			return counts, nil
 		}
-		if ctx.Err() != nil {
-			return counts, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return counts, err
 		}
 	}
-	return counts, nil
+}
+
+// advanceListed drives one page. stop is set at the lookback edge, where
+// later pages are older still and this pass is finished.
+func (r *Reconciler) advanceListed(
+	ctx context.Context,
+	items []openmeter.Invoice,
+	updatedSince time.Time,
+	claim claimReplay,
+	counts *sweepCounts,
+) bool {
+	for i := range items {
+		invoice := &items[i]
+		if !updatedSince.IsZero() && invoice.UpdatedAt.Before(updatedSince) {
+			return true
+		}
+		// Skip anything recent enough that its event may still be in
+		// flight. Racing a live notification would mean two workers
+		// driving the same invoice at once.
+		if r.now().Sub(invoice.UpdatedAt) < r.cfg.ReconcileMinAge {
+			continue
+		}
+		r.advanceOne(ctx, invoice, claim, counts)
+	}
+	return false
+}
+
+// advanceOne drives a single invoice. A failure is logged and swallowed so
+// one stuck invoice cannot stop the sweep from rescuing the rest.
+func (r *Reconciler) advanceOne(ctx context.Context, invoice *openmeter.Invoice, claim claimReplay, counts *sweepCounts) {
+	finish, ok := claimOrKeep(ctx, claim, invoice.ID)
+	if !ok {
+		counts.settled++
+		return
+	}
+
+	// List responses are not guaranteed to carry the lines, totals,
+	// external ids and metadata draftSync/DriveInvoice need — re-fetch
+	// the full invoice before driving it.
+	full, err := r.om.GetInvoice(ctx, invoice.ID)
+	if err != nil {
+		finish(err)
+		r.log.Error("reconcile could not reload invoice",
+			"invoice_id", invoice.ID, "error", err)
+		return
+	}
+
+	handler, err := r.settler.DriveInvoice(ctx, full)
+	finish(err)
+	if err != nil {
+		r.log.Error("reconcile could not advance invoice",
+			"invoice_id", full.ID,
+			"status", full.Status,
+			"extended_status", full.StatusDetails.ExtendedStatus,
+			"handler", handler,
+			"error", err)
+		return
+	}
+	r.countAdvanced(counts, handler, full)
+}
+
+// claimOrKeep asks the sweep's claim, if it has one. Without a claim there
+// is nothing to release when the drive finishes.
+func claimOrKeep(ctx context.Context, claim claimReplay, invoiceID string) (func(error), bool) {
+	if claim == nil {
+		return func(error) {
+			// No refill mark was claimed for this invoice.
+		}, true
+	}
+	return claim(ctx, invoiceID)
+}
+
+func (r *Reconciler) countAdvanced(counts *sweepCounts, handler string, full *openmeter.Invoice) {
+	switch handler {
+	case lifecycle.HandlerNoop:
+		return
+	case lifecycle.HandlerGrantRefill:
+		counts.replayed++
+		return
+	}
+	counts.redriven++
+	metrics.ReconcileRedriven.WithLabelValues(handler).Inc()
+	r.log.Info("reconcile re-drove stuck invoice",
+		"invoice_id", full.ID,
+		"handler", handler,
+		"status", full.Status,
+		"extended_status", full.StatusDetails.ExtendedStatus,
+		"stalled_for", r.now().Sub(full.UpdatedAt).Round(time.Second).String())
 }

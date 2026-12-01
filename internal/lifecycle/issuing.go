@@ -41,11 +41,7 @@ func (s *Settler) issuingSync(ctx context.Context, inv *openmeter.Invoice) error
 	if stripeInvoice.Status == "void" {
 		return s.voidIssuingSync(ctx, inv, tgt, stripeInvoice)
 	}
-	if err := s.freezeGrantBinding(ctx, inv, tgt, stripeInvoice); err != nil {
-		return err
-	}
-
-	stripeInvoice, err = s.finalizeDraftStripeInvoice(ctx, inv, tgt, stripeInvoice)
+	stripeInvoice, err = s.syncGrantBinding(ctx, inv, tgt, stripeInvoice, true)
 	if err != nil {
 		return err
 	}

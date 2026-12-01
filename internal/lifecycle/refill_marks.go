@@ -51,7 +51,9 @@ func (s *Settler) markRefill(ctx context.Context, invoiceID string, err error) {
 // When the marks store fails, the replay goes ahead unmarked. Replays are
 // idempotent in M4, and skipping them would stall recovery.
 func (s *Settler) ClaimRefillReplay(ctx context.Context, invoiceID string) (finish func(error), ok bool) {
-	noop := func(error) {}
+	noop := func(error) {
+		// No mark was claimed, so a later finish has nothing to release.
+	}
 	if s.refillMarks == nil {
 		return noop, true
 	}

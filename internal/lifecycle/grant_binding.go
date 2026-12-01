@@ -5,12 +5,28 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/pymthouse/settlement/internal/faults"
 	"github.com/pymthouse/settlement/internal/m4"
 	"github.com/pymthouse/settlement/internal/openmeter"
 	"github.com/pymthouse/settlement/internal/stripe"
 )
+
+// GrantBindLease is how long a crashed holder blocks one invoice's freeze
+// and finalization. It outlasts the Stripe calls inside the critical section
+// (a 30s timeout, a few retries) and then lets the next driver proceed.
+const GrantBindLease = 5 * time.Minute
+
+// GrantBindLock is the lease that lets one driver freeze and finalize an
+// invoice. dedupe.Store satisfies it. The claim is held only for that
+// critical section.
+type GrantBindLock interface {
+	// Claim records the key and reports whether this caller set it.
+	Claim(ctx context.Context, key string) (bool, error)
+	// Release drops the key.
+	Release(ctx context.Context, key string) error
+}
 
 // MetaM4GrantID names the M4 grant a usage invoice refills.
 //
@@ -54,14 +70,76 @@ func frozenGrant(stripeInvoice *stripe.Invoice) string {
 	return strings.TrimSpace(stripeInvoice.Metadata[MetaM4GrantID])
 }
 
+// syncGrantBinding freezes the grant and, when finalize is set, finalizes the
+// Stripe invoice, as one critical section.
+//
+// The lock is per OpenMeter invoice and is shared by live hooks, the
+// reconciliation sweep and every replica. The Stripe invoice is re-read after
+// the lock is held, so a driver that observed an unstamped draft cannot write
+// a grant onto an invoice another driver has already stamped or finalized.
+// A busy lock is a retryable error: the caller comes back and re-reads.
+func (s *Settler) syncGrantBinding(
+	ctx context.Context,
+	inv *openmeter.Invoice,
+	tgt target,
+	stripeInvoice *stripe.Invoice,
+	finalize bool,
+) (*stripe.Invoice, error) {
+	if s.bridge == nil {
+		if !finalize {
+			return stripeInvoice, nil
+		}
+		return s.finalizeDraftStripeInvoice(ctx, inv, tgt, stripeInvoice)
+	}
+
+	release, err := s.claimGrantBind(ctx, inv.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	fresh, err := s.stripe.GetInvoice(ctx, stripeInvoice.ID, tgt.requestOptions(""))
+	if err != nil {
+		return nil, classify("stripe_invoice_unreadable",
+			fmt.Errorf("re-read stripe invoice %s before freezing its grant: %w", stripeInvoice.ID, err))
+	}
+	if err := s.freezeGrantBinding(ctx, inv, tgt, fresh); err != nil {
+		return nil, err
+	}
+	if !finalize {
+		return fresh, nil
+	}
+	return s.finalizeDraftStripeInvoice(ctx, inv, tgt, fresh)
+}
+
+func (s *Settler) claimGrantBind(ctx context.Context, invoiceID string) (func(), error) {
+	if s.grantBind == nil {
+		return nil, fmt.Errorf("m4 grant binding lock is not configured for %s", invoiceID)
+	}
+	key := "m4-grant-bind:" + invoiceID
+	claimed, err := s.grantBind.Claim(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("claim m4 grant binding for %s: %w", invoiceID, err)
+	}
+	if !claimed {
+		return nil, fmt.Errorf("m4 grant binding for %s is in progress", invoiceID)
+	}
+	return func() {
+		if err := s.grantBind.Release(context.WithoutCancel(ctx), key); err != nil {
+			s.log.Warn("could not release the m4 grant binding", "invoice_id", invoiceID, "error", err)
+		}
+	}, nil
+}
+
 // freezeGrantBinding stamps the customer's current grant onto a draft Stripe
 // invoice that does not carry one yet.
 //
 // It is write-once: an invoice that already froze a grant keeps it even if the
 // customer has since been rebound, and a finalized invoice is never stamped.
-// It runs at both the draft and the issuing hook, so a redelivery or an
-// invoice drafted before the bridge was enabled is still covered up to the
-// moment it is finalized.
+// Callers hold the grant-bind lock and pass the invoice they re-read while
+// holding it. It runs at both the draft and the issuing hook, so a redelivery
+// or an invoice drafted before the bridge was enabled is still covered up to
+// the moment it is finalized.
 func (s *Settler) freezeGrantBinding(ctx context.Context, inv *openmeter.Invoice, tgt target, stripeInvoice *stripe.Invoice) error {
 	if s.bridge == nil || stripeInvoice.Status != "draft" || frozenGrant(stripeInvoice) != "" {
 		return nil

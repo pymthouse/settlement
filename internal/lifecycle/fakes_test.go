@@ -62,6 +62,10 @@ func (f *fakeStripe) SetInvoiceMetadata(id, key, value string) {
 	f.inner.SetInvoiceMetadata(id, key, value)
 }
 
+func (f *fakeStripe) SetBeforeUpdate(fn func()) {
+	f.inner.SetBeforeUpdate(fn)
+}
+
 func (f *fakeStripe) ItemsFor(invoiceID string) []stripe.InvoiceItem {
 	return f.inner.ItemsFor(invoiceID)
 }
@@ -122,6 +126,9 @@ type fakeOpenMeter struct {
 	conflictOn map[string]bool
 	// alreadyPaidOn makes payment/status answer a non-409 already-paid 4xx once.
 	alreadyPaidOn bool
+	// prematurePaidOn makes payment/status answer a 4xx that means trigger_paid
+	// arrived before issuing sync, once.
+	prematurePaidOn bool
 	// listPages is what ListInvoices returns.
 	listPages []openmeter.Invoice
 	// realizationRunActive makes invoice-pending-lines answer Konnect's
@@ -264,6 +271,11 @@ func (f *fakeOpenMeter) paymentStatus(w http.ResponseWriter, r *http.Request) {
 	if f.alreadyPaidOn {
 		f.alreadyPaidOn = false
 		http.Error(w, `{"message":"invoice is already paid; no leaving transition for trigger_paid"}`, http.StatusBadRequest)
+		return
+	}
+	if f.prematurePaidOn {
+		f.prematurePaidOn = false
+		http.Error(w, `{"message":"cannot trigger_paid from issuing.sync"}`, http.StatusBadRequest)
 		return
 	}
 	id := r.PathValue("id")

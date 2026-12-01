@@ -157,6 +157,75 @@ func refillCount(outcome string) float64 {
 	return m.GetCounter().GetValue()
 }
 
+func TestConcurrentFreezeCannotReplaceTheGrant(t *testing.T) {
+	ctx := context.Background()
+	om, sc := newFakeOpenMeter(t), newFakeStripe(t)
+	_, server := newFakeM4(t)
+	inv := draftInvoice()
+	inv.Metadata = openmeter.Metadata{"stripe_livemode": "false"}
+	om.putInvoice(inv)
+	om.putCustomerMetadata(inv.Customer.ID, bound())
+	s := newTestSettler(t, om, sc, func(c *config.Stripe) { c.SandboxSecretKey = "sk_test_bridge" })
+	if _, err := s.DriveInvoice(ctx, &inv); err != nil {
+		t.Fatal(err)
+	}
+	si := sc.OnlyInvoice(t)
+	if si.Metadata[MetaM4GrantID] != "" {
+		t.Fatal("bridge off must not stamp a grant")
+	}
+
+	s.SetPaymentBridge(&config.PaymentBridge{PrivateURL: server.URL, Token: bridgeToken}, nil)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var releaseOnce sync.Once
+	releaseUpdate := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseUpdate()
+	sc.SetBeforeUpdate(func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	})
+
+	inv.StatusDetails.ExtendedStatus = "issuing.sync"
+	inv.ExternalIDs.Invoicing = si.ID
+	om.putInvoice(inv)
+
+	var firstErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, firstErr = s.DriveInvoice(ctx, &inv)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first freeze to reach Stripe")
+	}
+
+	om.putCustomerMetadata(inv.Customer.ID, openmeter.Metadata{MetaM4GrantID: "grant_b", "stripe_livemode": "false"})
+	if _, err := s.DriveInvoice(ctx, &inv); err == nil || faults.IsPermanent(err) {
+		t.Fatalf("overlapping issuing must be retried, got %v", err)
+	}
+	releaseUpdate()
+	<-done
+	if firstErr != nil {
+		t.Fatal(firstErr)
+	}
+
+	got := sc.OnlyInvoice(t)
+	if got.Metadata[MetaM4GrantID] != "grant_a" || got.Status == "draft" {
+		t.Fatalf("first driver left status=%s m4_grant_id=%q", got.Status, got.Metadata[MetaM4GrantID])
+	}
+	if _, err := s.DriveInvoice(ctx, &inv); err != nil {
+		t.Fatal(err)
+	}
+	if got := sc.OnlyInvoice(t).Metadata[MetaM4GrantID]; got != "grant_a" {
+		t.Fatalf("the retry overwrote the frozen grant with %q", got)
+	}
+}
+
 func TestDraftSyncFreezesTheCustomerGrantOnTheStripeInvoice(t *testing.T) {
 	f := newBridgeFixture(t, bound())
 	if got := f.sc.OnlyInvoice(t).Metadata[MetaM4GrantID]; got != "grant_a" {
