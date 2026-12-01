@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/pymthouse/settlement/internal/config"
+	"github.com/pymthouse/settlement/internal/dedupe"
 	"github.com/pymthouse/settlement/internal/faults"
+	"github.com/pymthouse/settlement/internal/m4"
 	"github.com/pymthouse/settlement/internal/metrics"
 	"github.com/pymthouse/settlement/internal/openmeter"
 	"github.com/pymthouse/settlement/internal/stripe"
@@ -22,6 +24,7 @@ const (
 	HandlerIssuingSync    = "issuing_sync"
 	HandlerPaymentStatus  = "payment_status"
 	HandlerCollectRequest = "collect_request"
+	HandlerGrantRefill    = "grant_refill"
 	HandlerNoop           = "noop"
 )
 
@@ -34,6 +37,14 @@ type Settler struct {
 	now    func() time.Time
 
 	customerCache *metadataCache
+
+	// bridge and grants are set together when SETTLEMENT_PAYMENT_BRIDGE=m4.
+	bridge *config.PaymentBridge
+	grants *m4.Client
+	// refillMarks lets the sweep skip refills that reached a final outcome.
+	refillMarks RefillMarks
+	// grantBind lets one driver freeze and finalize an invoice at a time.
+	grantBind GrantBindLock
 }
 
 // New builds a Settler.
@@ -50,6 +61,32 @@ func New(om *openmeter.Client, sc *stripe.Client, cfg config.Stripe, log *slog.L
 
 // SetClock overrides the clock. Tests only.
 func (s *Settler) SetClock(now func() time.Time) { s.now = now }
+
+// SetPaymentBridge enables or disables grant refills before the worker starts.
+// marks may be nil, in which case the sweep replays every paid invoice in its
+// lookback.
+func (s *Settler) SetPaymentBridge(b *config.PaymentBridge, marks RefillMarks) {
+	s.bridge = nil
+	s.grants = nil
+	s.refillMarks = nil
+	s.grantBind = nil
+	if b != nil {
+		s.bridge = b
+		s.grants = m4.New(b.PrivateURL, b.Token)
+		s.refillMarks = marks
+		// One process is serialized even before the worker installs the Redis
+		// lease. Replicas share that lease; see SetGrantBindLock.
+		s.grantBind = dedupe.NewMemory(GrantBindLease)
+	}
+}
+
+// SetGrantBindLock replaces the in-process lease with one shared by every
+// replica. Nil leaves the lease SetPaymentBridge installed.
+func (s *Settler) SetGrantBindLock(lock GrantBindLock) {
+	if lock != nil {
+		s.grantBind = lock
+	}
+}
 
 // HandleOpenMeterNotification processes one raw OpenMeter notification body.
 func (s *Settler) HandleOpenMeterNotification(ctx context.Context, raw []byte) (string, error) {
@@ -88,6 +125,9 @@ func (s *Settler) HandleOpenMeterNotification(ctx context.Context, raw []byte) (
 // reconciliation sweep, which is what makes the sweep trustworthy: a
 // re-driven invoice takes exactly the same path a live event would have.
 func (s *Settler) DriveInvoice(ctx context.Context, inv *openmeter.Invoice) (string, error) {
+	if s.bridge != nil && inv.Status == openmeter.StatusPaid {
+		return HandlerGrantRefill, s.refill(ctx, inv)
+	}
 	if inv.NeedsAttention() {
 		metrics.InvoicesNeedingAttention.WithLabelValues(attentionLabel(inv)).Inc()
 		s.log.Warn("invoice needs attention",
@@ -192,6 +232,11 @@ func (s *Settler) HandleStripeEvent(ctx context.Context, raw []byte) (string, er
 			"stripe event %s livemode=%t does not match invoice %s stripe_livemode=%t",
 			event.ID, event.Livemode, invoiceID, wantLivemode)
 	}
+	if s.bridge != nil && trigger == openmeter.TriggerPaid {
+		if handler, err := s.verifyRefillSource(ctx, inv, event); err != nil {
+			return handler, err
+		}
+	}
 
 	s.log.Info("advancing payment status",
 		"event_id", event.ID,
@@ -202,43 +247,60 @@ func (s *Settler) HandleStripeEvent(ctx context.Context, raw []byte) (string, er
 		"stripe_account", event.Account,
 	)
 
-	if err := s.om.UpdatePaymentStatus(ctx, invoiceID, trigger); err != nil {
-		if openmeter.IsAlreadyApplied(err) {
-			// The invoice already moved — a duplicate delivery, or the
-			// reconciler got there first. The desired state holds either way.
-			metrics.InvoiceStateTransitions.WithLabelValues(trigger, "already_applied").Inc()
-			s.log.Info("payment status already applied", "invoice_id", invoiceID, "trigger", trigger)
-			return HandlerPaymentStatus, nil
-		}
-		// Stripe can pay (especially $0 invoices) before issuing sync finishes.
-		// Complete the sync hook, then retry the payment trigger once.
-		if trigger == openmeter.TriggerPaid && openmeter.IsPrematurePaymentTrigger(err) {
-			s.log.Info("payment arrived before issuing sync; completing sync first",
-				"invoice_id", invoiceID)
-			if syncErr := s.completeIssuingBeforePaid(ctx, invoiceID); syncErr != nil {
-				metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-				return HandlerPaymentStatus, fmt.Errorf(
-					"update payment status %s -> %s (after issuing sync): %w",
-					invoiceID, trigger, syncErr)
-			}
-			if retryErr := s.om.UpdatePaymentStatus(ctx, invoiceID, trigger); retryErr != nil {
-				if openmeter.IsAlreadyApplied(retryErr) {
-					metrics.InvoiceStateTransitions.WithLabelValues(trigger, "already_applied").Inc()
-					return HandlerPaymentStatus, nil
-				}
-				metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-				return HandlerPaymentStatus, fmt.Errorf(
-					"update payment status %s -> %s: %w", invoiceID, trigger, retryErr)
-			}
-			metrics.InvoiceStateTransitions.WithLabelValues(trigger, "ok").Inc()
-			return HandlerPaymentStatus, nil
-		}
-		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-		return HandlerPaymentStatus, fmt.Errorf("update payment status %s -> %s: %w", invoiceID, trigger, err)
+	handler, err := s.applyStripePaymentStatus(ctx, invoiceID, trigger)
+	if err == nil {
+		err = s.refillAfterTransition(ctx, invoiceID, trigger)
 	}
+	return handler, err
+}
 
-	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "ok").Inc()
-	return HandlerPaymentStatus, nil
+func (s *Settler) applyStripePaymentStatus(ctx context.Context, invoiceID, trigger string) (string, error) {
+	err := s.om.UpdatePaymentStatus(ctx, invoiceID, trigger)
+	if err == nil {
+		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "ok").Inc()
+		return HandlerPaymentStatus, nil
+	}
+	if openmeter.IsAlreadyApplied(err) {
+		// The invoice already moved — a duplicate delivery, or the
+		// reconciler got there first. The desired state holds either way.
+		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "already_applied").Inc()
+		s.log.Info("payment status already applied", "invoice_id", invoiceID, "trigger", trigger)
+		return HandlerPaymentStatus, nil
+	}
+	// Stripe can pay (especially $0 invoices) before issuing sync finishes.
+	// Complete the sync hook, then retry the payment trigger once.
+	if trigger == openmeter.TriggerPaid && openmeter.IsPrematurePaymentTrigger(err) {
+		return s.payAfterIssuing(ctx, invoiceID, trigger)
+	}
+	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
+	return HandlerPaymentStatus, paymentStatusUpdateError(invoiceID, trigger, err)
+}
+
+func paymentStatusUpdateError(invoiceID, trigger string, err error) error {
+	return fmt.Errorf("update payment status %s -> %s: %w", invoiceID, trigger, err)
+}
+
+// payAfterIssuing finishes a late issuing sync, then applies trigger_paid.
+func (s *Settler) payAfterIssuing(ctx context.Context, invoiceID, trigger string) (string, error) {
+	s.log.Info("payment arrived before issuing sync; completing sync first",
+		"invoice_id", invoiceID)
+	if syncErr := s.completeIssuingBeforePaid(ctx, invoiceID); syncErr != nil {
+		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
+		return HandlerPaymentStatus, fmt.Errorf(
+			"update payment status %s -> %s (after issuing sync): %w",
+			invoiceID, trigger, syncErr)
+	}
+	retryErr := s.om.UpdatePaymentStatus(ctx, invoiceID, trigger)
+	if retryErr == nil {
+		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "ok").Inc()
+		return HandlerPaymentStatus, nil
+	}
+	if openmeter.IsAlreadyApplied(retryErr) {
+		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "already_applied").Inc()
+		return HandlerPaymentStatus, nil
+	}
+	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
+	return HandlerPaymentStatus, paymentStatusUpdateError(invoiceID, trigger, retryErr)
 }
 
 // completeIssuingBeforePaid drives an invoice still parked at issuing.sync so
@@ -330,13 +392,13 @@ func (s *Settler) paymentPending(ctx context.Context, inv *openmeter.Invoice) er
 	if err := s.om.UpdatePaymentStatus(ctx, inv.ID, trigger); err != nil {
 		if openmeter.IsAlreadyApplied(err) {
 			metrics.InvoiceStateTransitions.WithLabelValues(trigger, "already_applied").Inc()
-			return nil
+			return s.refillAfterTransition(ctx, inv.ID, trigger)
 		}
 		metrics.InvoiceStateTransitions.WithLabelValues(trigger, "error").Inc()
-		return fmt.Errorf("update payment status %s -> %s: %w", inv.ID, trigger, err)
+		return paymentStatusUpdateError(inv.ID, trigger, err)
 	}
 	metrics.InvoiceStateTransitions.WithLabelValues(trigger, "ok").Inc()
-	return nil
+	return s.refillAfterTransition(ctx, inv.ID, trigger)
 }
 
 func triggerForStripeInvoiceStatus(inv *stripe.Invoice) (string, bool) {

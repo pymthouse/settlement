@@ -592,6 +592,32 @@ func TestAlreadyPaidTriggerIsTreatedAsSuccess(t *testing.T) {
 	}
 }
 
+func TestPaidBeforeIssuingSyncFinishesTheHookThenApplies(t *testing.T) {
+	om, sc := newFakeOpenMeter(t), newFakeStripe(t)
+	invoice := draftInvoice()
+	om.putInvoice(invoice)
+	om.putCustomerMetadata(invoice.Customer.ID, openmeter.Metadata{"stripe_livemode": "true"})
+	settler := newTestSettler(t, om, sc, nil)
+	ctx := context.Background()
+	if _, err := settler.DriveInvoice(ctx, &invoice); err != nil {
+		t.Fatal(err)
+	}
+	stripeInvoice := sc.OnlyInvoice(t)
+	invoice.StatusDetails.ExtendedStatus = "issuing.sync"
+	invoice.ExternalIDs.Invoicing = stripeInvoice.ID
+	om.putInvoice(invoice)
+	om.prematurePaidOn = true
+
+	body := []byte(`{"id":"evt_1","type":"invoice.paid","livemode":true,"data":{"object":{"id":"` + stripeInvoice.ID + `",
+		"metadata":{"` + MetaInvoiceID + `":"inv_om_1"}}}}`)
+	if _, err := settler.HandleStripeEvent(ctx, body); err != nil {
+		t.Fatalf("premature payment should finish issuing and apply, got %v", err)
+	}
+	if got := om.triggersFor(invoice.ID); len(got) != 1 || got[0] != openmeter.TriggerPaid {
+		t.Fatalf("triggers = %v", got)
+	}
+}
+
 func TestDraftConflictIsTreatedAsSuccess(t *testing.T) {
 	om, sc := newFakeOpenMeter(t), newFakeStripe(t)
 	invoice := draftInvoice()

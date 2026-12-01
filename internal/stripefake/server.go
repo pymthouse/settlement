@@ -110,6 +110,13 @@ type Server struct {
 	// "open") but leave Payments unset, so PrimaryPaymentIntent() fails
 	// exactly as it does against the real API during that window.
 	omitPaymentOnFinalize int
+
+	// amountPaid overrides the amount_paid recomputed from items, by invoice.
+	amountPaid map[string]int64
+
+	// beforeUpdate runs at the start of an invoice update, before the fake
+	// applies it. Tests use it to overlap a second writer with the first.
+	beforeUpdate func()
 }
 
 // New builds a fake Stripe server.
@@ -123,6 +130,7 @@ func New(cfg Config) *Server {
 		invoices:         map[string]*stripe.Invoice{},
 		items:            map[string]*stripe.InvoiceItem{},
 		paymentIntents:   map[string]*stripe.PaymentIntent{},
+		amountPaid:       map[string]int64{},
 		invoiceAccounts:  map[string]string{},
 		paymentIDs:       map[string]string{},
 		requests:         map[string]int{},
@@ -184,6 +192,30 @@ func (s *Server) SetInvoiceStatus(id, status string) {
 			inv.AmountPaid = inv.Total
 			inv.AmountDue = 0
 		}
+	}
+}
+
+// SetInvoiceAmountPaid pins amount_paid for a paid invoice, e.g. to model a
+// partial payment, instead of recomputing it from the items.
+func (s *Server) SetInvoiceAmountPaid(id string, amount int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.amountPaid[id] = amount
+	if inv, ok := s.invoices[id]; ok {
+		s.retotalLocked(inv)
+	}
+}
+
+// SetInvoiceMetadata sets one metadata key on an invoice out of band, as
+// another integration or a dashboard edit would.
+func (s *Server) SetInvoiceMetadata(id, key, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inv, ok := s.invoices[id]; ok {
+		if inv.Metadata == nil {
+			inv.Metadata = map[string]string{}
+		}
+		inv.Metadata[key] = value
 	}
 }
 
@@ -437,7 +469,22 @@ func (s *Server) searchInvoices(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"data": data})
 }
 
+// SetBeforeUpdate installs a hook invoked at the start of an invoice update,
+// before the fake applies it.
+func (s *Server) SetBeforeUpdate(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.beforeUpdate = fn
+}
+
 func (s *Server) updateInvoice(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	hook := s.beforeUpdate
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
 	form := parseForm(r)
 
 	s.mu.Lock()
@@ -447,6 +494,17 @@ func (s *Server) updateInvoice(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		notFound(w, "invoice")
 		return
+	}
+	// Stripe merges metadata keys on update; an empty value deletes the key.
+	for key, value := range metadataFrom(form) {
+		if invoice.Metadata == nil {
+			invoice.Metadata = map[string]string{}
+		}
+		if value == "" {
+			delete(invoice.Metadata, key)
+		} else {
+			invoice.Metadata[key] = value
+		}
 	}
 	if fee := form.Get("application_fee_amount"); fee != "" {
 		if invoice.Status != "draft" {
@@ -659,6 +717,9 @@ func (s *Server) retotalLocked(invoice *stripe.Invoice) {
 	if invoice.Status == "paid" {
 		invoice.AmountPaid = total
 		invoice.AmountDue = 0
+		if pinned, ok := s.amountPaid[invoice.ID]; ok {
+			invoice.AmountPaid = pinned
+		}
 	}
 }
 

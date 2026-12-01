@@ -56,6 +56,35 @@ func TestLoadWorkerRequiresItsUpstreams(t *testing.T) {
 	}
 }
 
+func TestM4WorkerRequiresPrivateCredentials(t *testing.T) {
+	minimalWorkerEnv(t)
+	t.Setenv("SETTLEMENT_PAYMENT_BRIDGE", "m4")
+	t.Setenv("M4_PRIVATE_URL", "")
+	t.Setenv("M4_ADMIN_TOKEN", "")
+	if _, err := LoadWorker(); err == nil {
+		t.Fatal("enabled bridge accepted incomplete configuration")
+	}
+	t.Setenv("M4_PRIVATE_URL", "http://clearinghouse:8081")
+	t.Setenv("M4_ADMIN_TOKEN", "test-only")
+	w, err := LoadWorker()
+	if err != nil || w.PaymentBridge == nil || w.PaymentBridge.Token != "test-only" || w.PaymentBridge.RefillLookback != 7*24*time.Hour {
+		t.Fatalf("invalid bridge config: %v", err)
+	}
+	t.Setenv("SETTLEMENT_M4_REFILL_LOOKBACK", "0s")
+	if _, err := LoadWorker(); err == nil {
+		t.Fatal("a zero refill lookback was accepted")
+	}
+	t.Setenv("SETTLEMENT_M4_REFILL_LOOKBACK", "48h")
+	if w, err := LoadWorker(); err != nil || w.PaymentBridge.RefillLookback != 48*time.Hour {
+		t.Fatalf("lookback override: %v", err)
+	}
+	t.Setenv("SETTLEMENT_PAYMENT_BRIDGE", "openmeter")
+	w, err = LoadWorker()
+	if err != nil || w.PaymentBridge != nil {
+		t.Fatalf("flag off should use existing lifecycle: %v", err)
+	}
+}
+
 func TestLoadWorkerRejectsInvalidValues(t *testing.T) {
 	cases := map[string]struct {
 		key, value string
