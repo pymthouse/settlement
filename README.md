@@ -286,6 +286,7 @@ The variables worth understanding before a production deploy:
 | `SETTLEMENT_APPLICATION_FEE_BPS` | The platform's cut on Connect invoices; opt-in, defaults to zero |
 | `SETTLEMENT_OPENMETER_*_STATUSES` | The `extendedStatus` values that mean "waiting on us" — verify against your deployment |
 | `SETTLEMENT_PAYMENT_BRIDGE` | `m4` refills M4 tenant grants from paid usage invoices; see [M4 grant refill](#m4-grant-refill-on-a-paid-usage-invoice) |
+| `SETTLEMENT_PYMTHOUSE_COMMAND_SECRETS` | Comma-separated bearer secrets for `POST /requests/pymthouse`. The producer verifies a pymthouse command and publishes it to `SETTLEMENT_KAFKA_TOPIC_PYMTHOUSE_COMMAND` (`pymthouse.commands.v1`) for the pymthouse worker; settlement's own worker never reads it. Unset, the endpoint answers 503 |
 
 ---
 

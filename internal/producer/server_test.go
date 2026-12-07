@@ -29,6 +29,7 @@ const (
 	// Synthetic fixture only — not a real webhook secret.
 	testStandardSecret = "whsec_c2V0dGxlbWVudC10ZXN0LWhtYWMta2V5LXYx"
 	testCollectSecret  = "collect_producer_test_secret"
+	testCommandSecret  = "pymthouse_command_test_secret"
 )
 
 // recordingPublisher captures what the doorman would have written to Kafka.
@@ -75,11 +76,13 @@ func newTestServer(t *testing.T, publisher Publisher) http.Handler {
 		OpenMeterWebhookSecrets:     []string{testStandardSecret},
 		OpenMeterToleranceSecs:      300,
 		CollectRequestSecrets:       []string{testCollectSecret},
+		PymthouseCommandSecrets:     []string{testCommandSecret},
 		Kafka: config.Kafka{
-			TopicStripe:         "billing.stripe.events.v1",
-			TopicOpenMeter:      "billing.openmeter.invoices.v1",
-			TopicCollectRequest: "billing.collect.requests.v1",
-			WriteTimeout:        5 * time.Second,
+			TopicStripe:           "billing.stripe.events.v1",
+			TopicOpenMeter:        "billing.openmeter.invoices.v1",
+			TopicCollectRequest:   "billing.collect.requests.v1",
+			TopicPymthouseCommand: "pymthouse.commands.v1",
+			WriteTimeout:          5 * time.Second,
 		},
 	}
 	return New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), publisher).Routes()
@@ -294,6 +297,91 @@ func TestCollectRequestEndpointRefusesTrafficWhenUnconfigured(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/requests/collect", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer anything")
+
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", rec.Code)
+	}
+}
+
+func TestPymthouseCommandIsVerifiedAndPublishedInItsLane(t *testing.T) {
+	publisher := &recordingPublisher{}
+	server := newTestServer(t, publisher)
+
+	body := `{"id":"cmd_1","type":"receipt.advance","key":"live:platform:pi_1","subject":{"paymentIntentId":"pi_1"}}`
+	req := httptest.NewRequest(http.MethodPost, "/requests/pymthouse", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testCommandSecret)
+
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	msg := publisher.only(t)
+	if msg.Topic != "pymthouse.commands.v1" {
+		t.Errorf("topic = %q", msg.Topic)
+	}
+	if string(msg.Key) != "live:platform:pi_1" {
+		t.Errorf("partition key = %q, want the key pymthouse chose", string(msg.Key))
+	}
+	if string(msg.Value) != body {
+		t.Error("the published value must be the raw, unmodified body")
+	}
+}
+
+// Each first-party endpoint has its own secret: the collect secret opens only
+// the collect endpoint.
+func TestPymthouseCommandRejectsTheCollectSecret(t *testing.T) {
+	publisher := &recordingPublisher{}
+	server := newTestServer(t, publisher)
+
+	req := httptest.NewRequest(http.MethodPost, "/requests/pymthouse",
+		strings.NewReader(`{"id":"cmd_1","type":"receipt.advance","key":"k"}`))
+	req.Header.Set("Authorization", "Bearer "+testCollectSecret)
+
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", rec.Code)
+	}
+	if publisher.count() != 0 {
+		t.Error("a command with the wrong secret was published")
+	}
+}
+
+func TestPymthouseCommandWithoutAnEnvelopeIsRejected(t *testing.T) {
+	publisher := &recordingPublisher{}
+	server := newTestServer(t, publisher)
+
+	req := httptest.NewRequest(http.MethodPost, "/requests/pymthouse", strings.NewReader(`{"id":"cmd_1","type":"receipt.advance"}`))
+	req.Header.Set("Authorization", "Bearer "+testCommandSecret)
+
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", rec.Code)
+	}
+	if publisher.count() != 0 {
+		t.Error("a command without a key was published")
+	}
+}
+
+func TestPymthouseCommandEndpointRefusesTrafficWhenUnconfigured(t *testing.T) {
+	publisher := &recordingPublisher{}
+	cfg := config.Producer{
+		MaxBodyBytes:          1 << 20,
+		CollectRequestSecrets: []string{testCollectSecret},
+		Kafka:                 config.Kafka{TopicPymthouseCommand: "t", WriteTimeout: time.Second},
+	}
+	server := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), publisher).Routes()
+
+	req := httptest.NewRequest(http.MethodPost, "/requests/pymthouse", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+testCollectSecret)
 
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)

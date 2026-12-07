@@ -2,6 +2,7 @@ package events
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -227,5 +228,42 @@ func TestIsOpenMeterInvoiceEvent(t *testing.T) {
 		if IsOpenMeterInvoiceEvent(eventType) {
 			t.Errorf("IsOpenMeterInvoiceEvent(%q) = true, want false", eventType)
 		}
+	}
+}
+
+func TestDescribePymthouseCommandKeysOnTheCommandKey(t *testing.T) {
+	desc, err := Describe(SourcePymthouseCommand,
+		[]byte(`{"id":"cmd_1","type":"user_balance_move.advance","key":"app_1:user_1","subject":{"appId":"app_1"}}`))
+	if err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	want := Descriptor{
+		Source:       SourcePymthouseCommand,
+		EventID:      "cmd_1",
+		EventType:    "user_balance_move.advance",
+		PartitionKey: "app_1:user_1",
+	}
+	if desc != want {
+		t.Errorf("descriptor = %+v, want %+v", desc, want)
+	}
+	if desc.DedupeKey() != "pymthouse-command:cmd_1" {
+		t.Errorf("dedupe key = %q", desc.DedupeKey())
+	}
+}
+
+func TestDescribePymthouseCommandRejectsAnIncompleteEnvelope(t *testing.T) {
+	long := strings.Repeat("k", maxCommandFieldLen+1)
+	for name, body := range map[string]string{
+		"not json":     `nope`,
+		"missing id":   `{"type":"t","key":"k"}`,
+		"missing type": `{"id":"i","key":"k"}`,
+		"missing key":  `{"id":"i","type":"t"}`,
+		"long key":     `{"id":"i","type":"t","key":"` + long + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DescribePymthouseCommand([]byte(body)); !errors.Is(err, ErrUnparseable) {
+				t.Errorf("err = %v, want ErrUnparseable", err)
+			}
+		})
 	}
 }

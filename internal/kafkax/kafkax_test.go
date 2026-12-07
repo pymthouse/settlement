@@ -4,14 +4,15 @@ import "testing"
 
 func TestDefaultBillingTopicSpecsCoversEveryBillingTopic(t *testing.T) {
 	specs := DefaultBillingTopicSpecs(Options{
-		TopicOpenMeter:      "billing.openmeter.invoices.v1",
-		TopicStripe:         "billing.stripe.events.v1",
-		TopicDLQ:            "billing.dlq.v1",
-		TopicCollectRequest: "billing.collect.requests.v1",
+		TopicOpenMeter:        "billing.openmeter.invoices.v1",
+		TopicStripe:           "billing.stripe.events.v1",
+		TopicDLQ:              "billing.dlq.v1",
+		TopicCollectRequest:   "billing.collect.requests.v1",
+		TopicPymthouseCommand: "pymthouse.commands.v1",
 	})
 
-	if len(specs) != 4 {
-		t.Fatalf("got %d specs, want 4", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("got %d specs, want 5", len(specs))
 	}
 	names := map[string]bool{}
 	for _, s := range specs {
@@ -28,6 +29,7 @@ func TestDefaultBillingTopicSpecsCoversEveryBillingTopic(t *testing.T) {
 		"billing.stripe.events.v1",
 		"billing.dlq.v1",
 		"billing.collect.requests.v1",
+		"pymthouse.commands.v1",
 	} {
 		if !names[want] {
 			t.Errorf("missing spec for %s", want)

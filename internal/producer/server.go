@@ -42,6 +42,7 @@ type Server struct {
 	stripeSandbox *webhook.StripeVerifier
 	standard      *webhook.StandardVerifier
 	collectShared *webhook.SharedSecretVerifier
+	commandShared *webhook.SharedSecretVerifier
 	now           func() time.Time
 }
 
@@ -55,18 +56,20 @@ func New(cfg config.Producer, log *slog.Logger, publisher Publisher) *Server {
 		stripeSandbox: webhook.NewStripeVerifier(cfg.StripeSandboxWebhookSecrets, cfg.StripeToleranceSeconds),
 		standard:      webhook.NewStandardVerifier(cfg.OpenMeterWebhookSecrets, cfg.OpenMeterToleranceSecs),
 		collectShared: webhook.NewSharedSecretVerifier(cfg.CollectRequestSecrets),
+		commandShared: webhook.NewSharedSecretVerifier(cfg.PymthouseCommandSecrets),
 		now:           time.Now,
 	}
 }
 
 // Routes returns the HTTP surface: the two webhook endpoints, the pymthouse
-// collect-request endpoint, liveness, readiness and metrics.
+// collect-request and command endpoints, liveness, readiness and metrics.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhooks/stripe", s.handleStripe)
 	mux.HandleFunc("POST /webhooks/stripe/sandbox", s.handleStripeSandbox)
 	mux.HandleFunc("POST /webhooks/openmeter", s.handleOpenMeter)
 	mux.HandleFunc("POST /requests/collect", s.handleCollectRequest)
+	mux.HandleFunc("POST /requests/pymthouse", s.handlePymthouseCommand)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok")
@@ -170,29 +173,49 @@ func (s *Server) handleOpenMeter(w http.ResponseWriter, r *http.Request) {
 // audit trail and lands in the same per-customer lane as everything else for
 // that customer.
 func (s *Server) handleCollectRequest(w http.ResponseWriter, r *http.Request) {
+	s.acceptFirstParty(w, r, events.SourceCollectRequest, s.collectShared, s.cfg.Kafka.TopicCollectRequest)
+}
+
+// handlePymthouseCommand accepts a pymthouse command that carries one of its
+// own money flows on. Settlement does not act on it: it verifies and
+// publishes it for the pymthouse worker, so a command pymthouse posts from a
+// serverless request is durable once this answers 200.
+func (s *Server) handlePymthouseCommand(w http.ResponseWriter, r *http.Request) {
+	s.acceptFirstParty(w, r, events.SourcePymthouseCommand, s.commandShared, s.cfg.Kafka.TopicPymthouseCommand)
+}
+
+// acceptFirstParty verifies a first-party request by its bearer shared secret,
+// then publishes it like a provider webhook.
+func (s *Server) acceptFirstParty(
+	w http.ResponseWriter,
+	r *http.Request,
+	source string,
+	verifier *webhook.SharedSecretVerifier,
+	topic string,
+) {
 	start := s.now()
 	defer func() {
-		metrics.WebhookDuration.WithLabelValues(events.SourceCollectRequest).Observe(time.Since(start).Seconds())
+		metrics.WebhookDuration.WithLabelValues(source).Observe(time.Since(start).Seconds())
 	}()
 
-	if !s.collectShared.Enabled() {
-		s.reject(w, events.SourceCollectRequest, "not_configured", http.StatusServiceUnavailable,
-			"collect requests are not configured", nil)
+	if !verifier.Enabled() || topic == "" {
+		s.reject(w, source, "not_configured", http.StatusServiceUnavailable,
+			source+" requests are not configured", nil)
 		return
 	}
 
-	body, ok := s.readBody(w, r, events.SourceCollectRequest)
+	body, ok := s.readBody(w, r, source)
 	if !ok {
 		return
 	}
 
 	presented := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if err := s.collectShared.Verify(presented); err != nil {
-		s.reject(w, events.SourceCollectRequest, "bad_secret", http.StatusUnauthorized, "invalid secret", err)
+	if err := verifier.Verify(presented); err != nil {
+		s.reject(w, source, "bad_secret", http.StatusUnauthorized, "invalid secret", err)
 		return
 	}
 
-	s.accept(w, r, events.SourceCollectRequest, s.cfg.Kafka.TopicCollectRequest, body)
+	s.accept(w, r, source, topic, body)
 }
 
 // readBody reads at most MaxBodyBytes of the request. The cap is a defence
