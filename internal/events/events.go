@@ -111,7 +111,7 @@ type stripeEvent struct {
 func DescribeStripe(raw []byte) (Descriptor, error) {
 	var ev stripeEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	if ev.ID == "" || ev.Type == "" {
 		return Descriptor{}, fmt.Errorf("%w: missing id or type", ErrUnparseable)
@@ -179,7 +179,7 @@ type openMeterNotification struct {
 func DescribeOpenMeter(raw []byte) (Descriptor, error) {
 	var n openMeterNotification
 	if err := json.Unmarshal(raw, &n); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	if n.ID == "" || n.Type == "" {
 		return Descriptor{}, fmt.Errorf("%w: missing id or type", ErrUnparseable)
@@ -233,7 +233,7 @@ type collectRequest struct {
 func DescribeCollectRequest(raw []byte) (Descriptor, error) {
 	var req collectRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	if req.CustomerID == "" {
 		return Descriptor{}, fmt.Errorf("%w: missing customerId", ErrUnparseable)
@@ -269,7 +269,7 @@ const maxCommandFieldLen = 256
 func DescribePymthouseCommand(raw []byte) (Descriptor, error) {
 	var cmd pymthouseCommand
 	if err := json.Unmarshal(raw, &cmd); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	fields := []struct{ name, value string }{{"id", cmd.ID}, {"type", cmd.Type}, {"key", cmd.Key}}
 	for _, field := range fields {
@@ -318,4 +318,9 @@ func (d Descriptor) DedupeKey() string {
 func IsOpenMeterInvoiceEvent(eventType string) bool {
 	t := strings.TrimPrefix(eventType, "invoicing.")
 	return t == "invoice.created" || t == "invoice.updated"
+}
+
+// unparseable wraps a decode failure as ErrUnparseable.
+func unparseable(err error) error {
+	return fmt.Errorf("%w: %v", ErrUnparseable, err)
 }
