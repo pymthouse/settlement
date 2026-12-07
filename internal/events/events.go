@@ -26,6 +26,11 @@ const (
 	// verify-then-publish path so it gets the same audit trail and the same
 	// per-customer lane ordering as everything else.
 	SourceCollectRequest = "pymthouse"
+	// SourcePymthouseCommand marks a pymthouse command that carries one of its
+	// own money flows on (a prepaid receipt, an app move, a user's balance
+	// move). Settlement only verifies and publishes it; the pymthouse worker
+	// consumes it. Verified with its own shared secret, like a collect request.
+	SourcePymthouseCommand = "pymthouse-command"
 )
 
 // Kafka header keys. They are prefixed to avoid colliding with headers added
@@ -106,7 +111,7 @@ type stripeEvent struct {
 func DescribeStripe(raw []byte) (Descriptor, error) {
 	var ev stripeEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	if ev.ID == "" || ev.Type == "" {
 		return Descriptor{}, fmt.Errorf("%w: missing id or type", ErrUnparseable)
@@ -174,7 +179,7 @@ type openMeterNotification struct {
 func DescribeOpenMeter(raw []byte) (Descriptor, error) {
 	var n openMeterNotification
 	if err := json.Unmarshal(raw, &n); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	if n.ID == "" || n.Type == "" {
 		return Descriptor{}, fmt.Errorf("%w: missing id or type", ErrUnparseable)
@@ -228,7 +233,7 @@ type collectRequest struct {
 func DescribeCollectRequest(raw []byte) (Descriptor, error) {
 	var req collectRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return Descriptor{}, fmt.Errorf("%w: %v", ErrUnparseable, err)
+		return Descriptor{}, unparseable(err)
 	}
 	if req.CustomerID == "" {
 		return Descriptor{}, fmt.Errorf("%w: missing customerId", ErrUnparseable)
@@ -244,6 +249,46 @@ func DescribeCollectRequest(raw []byte) (Descriptor, error) {
 	}, nil
 }
 
+// pymthouseCommand is the envelope of a pymthouse command. The subject is
+// pymthouse's own business and is carried in the raw body untouched.
+type pymthouseCommand struct {
+	// ID names this command: minted once per decision, reused verbatim if
+	// pymthouse repeats the same post.
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	// Key is the partition key pymthouse chose, so every command about one
+	// receipt, app or user lands in one lane.
+	Key string `json:"key"`
+}
+
+// maxCommandFieldLen bounds the envelope fields that become headers.
+const maxCommandFieldLen = 256
+
+// DescribePymthouseCommand extracts routing metadata from a raw pymthouse
+// command body.
+func DescribePymthouseCommand(raw []byte) (Descriptor, error) {
+	var cmd pymthouseCommand
+	if err := json.Unmarshal(raw, &cmd); err != nil {
+		return Descriptor{}, unparseable(err)
+	}
+	fields := []struct{ name, value string }{{"id", cmd.ID}, {"type", cmd.Type}, {"key", cmd.Key}}
+	for _, field := range fields {
+		name, value := field.name, field.value
+		if value == "" {
+			return Descriptor{}, fmt.Errorf("%w: missing %s", ErrUnparseable, name)
+		}
+		if len(value) > maxCommandFieldLen {
+			return Descriptor{}, fmt.Errorf("%w: %s longer than %d bytes", ErrUnparseable, name, maxCommandFieldLen)
+		}
+	}
+	return Descriptor{
+		Source:       SourcePymthouseCommand,
+		EventID:      cmd.ID,
+		EventType:    cmd.Type,
+		PartitionKey: cmd.Key,
+	}, nil
+}
+
 // Describe dispatches to the per-source describer.
 func Describe(source string, raw []byte) (Descriptor, error) {
 	switch source {
@@ -253,6 +298,8 @@ func Describe(source string, raw []byte) (Descriptor, error) {
 		return DescribeOpenMeter(raw)
 	case SourceCollectRequest:
 		return DescribeCollectRequest(raw)
+	case SourcePymthouseCommand:
+		return DescribePymthouseCommand(raw)
 	default:
 		return Descriptor{}, fmt.Errorf("%w: unknown source %q", ErrUnparseable, source)
 	}
@@ -271,4 +318,9 @@ func (d Descriptor) DedupeKey() string {
 func IsOpenMeterInvoiceEvent(eventType string) bool {
 	t := strings.TrimPrefix(eventType, "invoicing.")
 	return t == "invoice.created" || t == "invoice.updated"
+}
+
+// unparseable wraps a decode failure as ErrUnparseable.
+func unparseable(err error) error {
+	return fmt.Errorf("%w: %v", ErrUnparseable, err)
 }

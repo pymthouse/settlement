@@ -71,6 +71,9 @@ type Kafka struct {
 	// business decision, and conflating them would make the audit trail read
 	// as if OpenMeter asked for something it never did.
 	TopicCollectRequest string
+	// TopicPymthouseCommand carries verified pymthouse commands for the
+	// pymthouse worker. Settlement's own worker never reads it.
+	TopicPymthouseCommand string
 	// ConsumerGroup is the worker's Kafka consumer group id.
 	ConsumerGroup string
 
@@ -113,6 +116,11 @@ type Producer struct {
 	// equality, not HMAC'd over a body, since pymthouse is not signing a
 	// payload it wants replay-verified months later the way Stripe does.
 	CollectRequestSecrets []string
+
+	// PymthouseCommandSecrets authenticate pymthouse's commands for its own
+	// worker. A separate list from CollectRequestSecrets, so either can be
+	// rotated or revoked alone.
+	PymthouseCommandSecrets []string
 
 	Kafka Kafka
 }
@@ -275,6 +283,7 @@ func LoadProducer() (Producer, error) {
 		OpenMeterWebhookSecrets:     envList("SETTLEMENT_OPENMETER_WEBHOOK_SECRETS"),
 		OpenMeterToleranceSecs:      int64(envInt("SETTLEMENT_OPENMETER_TOLERANCE_SECONDS", 300, &errs)),
 		CollectRequestSecrets:       envList("SETTLEMENT_COLLECT_REQUEST_SECRETS"),
+		PymthouseCommandSecrets:     envList("SETTLEMENT_PYMTHOUSE_COMMAND_SECRETS"),
 		Kafka:                       loadKafka(&errs),
 	}
 
@@ -421,19 +430,20 @@ func validateWorkerRuntime(w Worker, errs *[]error) {
 
 func loadKafka(errs *[]error) Kafka {
 	k := Kafka{
-		Brokers:             envListDefault("SETTLEMENT_KAFKA_BROKERS", []string{"localhost:9092"}),
-		TopicStripe:         env("SETTLEMENT_KAFKA_TOPIC_STRIPE", "billing.stripe.events.v1"),
-		TopicOpenMeter:      env("SETTLEMENT_KAFKA_TOPIC_OPENMETER", "billing.openmeter.invoices.v1"),
-		TopicDLQ:            env("SETTLEMENT_KAFKA_TOPIC_DLQ", "billing.settlement.dlq.v1"),
-		TopicCollectRequest: env("SETTLEMENT_KAFKA_TOPIC_COLLECT_REQUEST", "billing.collect.requests.v1"),
-		ConsumerGroup:       env("SETTLEMENT_KAFKA_CONSUMER_GROUP", "settlement-worker"),
-		SASLMechanism:       strings.ToLower(env("SETTLEMENT_KAFKA_SASL_MECHANISM", "")),
-		SASLUsername:        env("SETTLEMENT_KAFKA_SASL_USERNAME", ""),
-		SASLPassword:        env("SETTLEMENT_KAFKA_SASL_PASSWORD", ""),
-		TLSEnabled:          envBool("SETTLEMENT_KAFKA_TLS", false, errs),
-		RequiredAcks:        envInt("SETTLEMENT_KAFKA_REQUIRED_ACKS", -1, errs),
-		WriteTimeout:        envDuration("SETTLEMENT_KAFKA_WRITE_TIMEOUT", 10*time.Second, errs),
-		DialTimeout:         envDuration("SETTLEMENT_KAFKA_DIAL_TIMEOUT", 10*time.Second, errs),
+		Brokers:               envListDefault("SETTLEMENT_KAFKA_BROKERS", []string{"localhost:9092"}),
+		TopicStripe:           env("SETTLEMENT_KAFKA_TOPIC_STRIPE", "billing.stripe.events.v1"),
+		TopicOpenMeter:        env("SETTLEMENT_KAFKA_TOPIC_OPENMETER", "billing.openmeter.invoices.v1"),
+		TopicDLQ:              env("SETTLEMENT_KAFKA_TOPIC_DLQ", "billing.settlement.dlq.v1"),
+		TopicCollectRequest:   env("SETTLEMENT_KAFKA_TOPIC_COLLECT_REQUEST", "billing.collect.requests.v1"),
+		TopicPymthouseCommand: env("SETTLEMENT_KAFKA_TOPIC_PYMTHOUSE_COMMAND", "pymthouse.commands.v1"),
+		ConsumerGroup:         env("SETTLEMENT_KAFKA_CONSUMER_GROUP", "settlement-worker"),
+		SASLMechanism:         strings.ToLower(env("SETTLEMENT_KAFKA_SASL_MECHANISM", "")),
+		SASLUsername:          env("SETTLEMENT_KAFKA_SASL_USERNAME", ""),
+		SASLPassword:          env("SETTLEMENT_KAFKA_SASL_PASSWORD", ""),
+		TLSEnabled:            envBool("SETTLEMENT_KAFKA_TLS", false, errs),
+		RequiredAcks:          envInt("SETTLEMENT_KAFKA_REQUIRED_ACKS", -1, errs),
+		WriteTimeout:          envDuration("SETTLEMENT_KAFKA_WRITE_TIMEOUT", 10*time.Second, errs),
+		DialTimeout:           envDuration("SETTLEMENT_KAFKA_DIAL_TIMEOUT", 10*time.Second, errs),
 	}
 	switch k.SASLMechanism {
 	case "", "plain", "scram-sha-256", "scram-sha-512":

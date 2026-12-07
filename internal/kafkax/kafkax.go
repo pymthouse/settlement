@@ -199,7 +199,7 @@ func DefaultBillingTopicSpecs(o Options) []TopicSpec {
 	}
 
 	var specs []TopicSpec
-	for _, name := range []string{o.TopicOpenMeter, o.TopicStripe, o.TopicDLQ, o.TopicCollectRequest} {
+	for _, name := range []string{o.TopicOpenMeter, o.TopicStripe, o.TopicDLQ, o.TopicCollectRequest, o.TopicPymthouseCommand} {
 		if name == "" {
 			continue
 		}

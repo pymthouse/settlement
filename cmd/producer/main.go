@@ -74,6 +74,8 @@ func main() {
 			"openmeter_topic", cfg.Kafka.TopicOpenMeter,
 			"collect_request_topic", cfg.Kafka.TopicCollectRequest,
 			"collect_requests_enabled", len(cfg.CollectRequestSecrets) > 0,
+			"pymthouse_command_topic", cfg.Kafka.TopicPymthouseCommand,
+			"pymthouse_commands_enabled", len(cfg.PymthouseCommandSecrets) > 0,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
